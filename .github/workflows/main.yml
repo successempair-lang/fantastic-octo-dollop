@@ -1,38 +1,124 @@
-name: Render 10s Bloodshot Film
+name: Render Bloodshot 3D (16:9)
 
 on:
-  workflow_dispatch:   # इससे आप GitHub Actions टैब से मैन्युअली रन कर सकते हैं
+  workflow_dispatch:
+    inputs:
+      film:
+        description: "Bloodshot example film to render (e.g. celadon, copper_relay)"
+        required: false
+        default: "celadon"
+        type: string
+      resolution:
+        description: "Artifact MP4 resolution (360p saves mobile data)"
+        required: false
+        default: "360p"
+        type: choice
+        options:
+          - "360p"
+          - "1080p"
+      still_frame:
+        description: "Preview still frame number (e.g. f57)"
+        required: false
+        default: "f57"
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
-  render:
-    runs-on: macos-15   # Apple Silicon रनर (Bloodshot के लिए आवश्यक)[reference:1]
-    timeout-minutes: 30
+  render-bloodshot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Clone Bloodshot engine
+      - name: Install Linux headless dependencies
         run: |
-          git clone --depth 1 https://github.com/anomalyco/bloodshot.git bloodshot-engine
+          set -euo pipefail
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y -qq --no-install-recommends \
+            git ca-certificates curl unzip xz-utils rsync pkg-config \
+            clang clang-20 zlib1g-dev \
+            libwayland-dev libxcb1-dev libxkbcommon-dev \
+            libfribidi-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libpng-dev libcairo2-dev libexif-dev libglu1-mesa-dev libicu-dev \
+            glslc mesa-vulkan-drivers \
+            ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libavfilter-dev \
+            fonts-noto-core fonts-dejavu-core fonts-liberation
 
-      - name: Setup Bloodshot toolchain
+      - name: Cache wgpu-native v29.0.1.1
+        id: cache-wgpu
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/opt/wgpu-29
+          key: wgpu-native-v29.0.1.1-linux-x86_64
+
+      - name: Download wgpu-native v29.0.1.1
+        if: steps.cache-wgpu.outputs.cache-hit != 'true'
         run: |
-          cd bloodshot-engine
-          ./scripts/bloodshot setup --no-oidn
+          set -euo pipefail
+          mkdir -p "$HOME/.local/opt/wgpu-29"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          printf '%s  %s\n' \
+            "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a" \
+            "$RUNNER_TEMP/wgpu.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/wgpu.zip" 'include/webgpu/*' 'lib/*' -d "$HOME/.local/opt/wgpu-29"
+          rm -f "$RUNNER_TEMP/wgpu.zip"
 
-      - name: Copy your custom .blood film
+      - name: Clone Bloodshot
         run: |
-          # यह मान लिया गया है कि आपकी फ़ाइल रिपॉजिटरी की जड़ में demo.blood नाम से है
-          cp demo.blood bloodshot-engine/src/examples/flagship/
+          set -euo pipefail
+          git clone --depth 1 https://github.com/anomalyco/bloodshot.git bloodshot
 
-      - name: Verify and render film
+      - name: Set up Blood toolchain and cache dir
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cd bloodshot-engine
-          ./scripts/bloodshot verify demo          # फ़ाइल का नाम (एक्सटेंशन के बिना)
-          ./scripts/bloodshot render demo renders/demo_10s.mp4
+          set -euo pipefail
+          cd bloodshot
+          # Keep BLOOD_CACHE_DIR outside the checkout with strict permissions
+          cache_dir="$RUNNER_TEMP/blood-cache"
+          rm -rf "$cache_dir"
+          mkdir -m 700 "$cache_dir"
+          echo "BLOOD_CACHE_DIR=$cache_dir" >> "$GITHUB_ENV"
+          echo "WGPU_HOME=$HOME/.local/opt/wgpu-29" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=clang-20" >> "$GITHUB_ENV"
+          echo "BLOODSHOT_TRACE=cpu" >> "$GITHUB_ENV"
+          ./scripts/bloodshot setup
 
-      - name: Upload rendered video as artifact
+      - name: Build and render Bloodshot 3D film
+        run: |
+          set -euo pipefail
+          cd bloodshot
+          FILM="${{ inputs.film || 'celadon' }}"
+          STILL="${{ inputs.still_frame || 'f57' }}"
+          RES="${{ inputs.resolution || '360p' }}"
+
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          ./scripts/bloodshot build "$FILM"
+
+          # Render a single preview still frame
+          "./target/${FILM}" --still "$GITHUB_WORKSPACE/out/${FILM}_${STILL}.png" --at "$STILL"
+
+          # Render the full 16:9 film to MP4
+          ./scripts/bloodshot render "$FILM" "target/${FILM}_full.mp4"
+
+          if [ "$RES" = "360p" ]; then
+            ffmpeg -y -i "target/${FILM}_full.mp4" \
+              -vf "scale=640:360:flags=lanczos" \
+              -c:v libx264 -preset fast -crf 24 -pix_fmt yuv420p \
+              -c:a aac -b:a 128k \
+              "$GITHUB_WORKSPACE/out/${FILM}_360p.mp4"
+          else
+            cp "target/${FILM}_full.mp4" "$GITHUB_WORKSPACE/out/${FILM}_1080p.mp4"
+          fi
+
+          ls -lh "$GITHUB_WORKSPACE/out"
+
+      - name: Upload rendered outputs
         uses: actions/upload-artifact@v4
         with:
-          name: rendered-video
-          path: bloodshot-engine/renders/demo_10s.mp4
+          name: bloodshot-${{ inputs.film || 'celadon' }}-${{ inputs.resolution || '360p' }}
+          path: out/*
+          retention-days: 7
