@@ -1,0 +1,38 @@
+name: Render 10s Bloodshot Film
+
+on:
+  workflow_dispatch:   # इससे आप GitHub Actions टैब से मैन्युअली रन कर सकते हैं
+
+jobs:
+  render:
+    runs-on: macos-15   # Apple Silicon रनर (Bloodshot के लिए आवश्यक)[reference:1]
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone Bloodshot engine
+        run: |
+          git clone --depth 1 https://github.com/anomalyco/bloodshot.git bloodshot-engine
+
+      - name: Setup Bloodshot toolchain
+        run: |
+          cd bloodshot-engine
+          ./scripts/bloodshot setup --no-oidn
+
+      - name: Copy your custom .blood film
+        run: |
+          # यह मान लिया गया है कि आपकी फ़ाइल रिपॉजिटरी की जड़ में demo.blood नाम से है
+          cp demo.blood bloodshot-engine/src/examples/flagship/
+
+      - name: Verify and render film
+        run: |
+          cd bloodshot-engine
+          ./scripts/bloodshot verify demo          # फ़ाइल का नाम (एक्सटेंशन के बिना)
+          ./scripts/bloodshot render demo renders/demo_10s.mp4
+
+      - name: Upload rendered video as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-video
+          path: bloodshot-engine/renders/demo_10s.mp4
